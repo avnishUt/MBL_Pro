@@ -59,6 +59,19 @@ async function postJson(url, headers, body, timeoutMs) {
   });
 }
 
+/** Pull a concise error message from an OpenAI/Gemini JSON error body, falling back to raw text. */
+function extractErrorDetail(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  try {
+    const parsed = JSON.parse(text);
+    const item = Array.isArray(parsed) ? parsed[0] : parsed;
+    const msg = item?.error?.message || item?.message;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim().slice(0, 160);
+  } catch {}
+  return text.slice(0, 160);
+}
+
 /**
  * One OpenAI-compatible chat call that must return the voice-fill JSON.
  * Shared by the local engine and Gemini (extractGemini.js), which differ only
@@ -82,9 +95,10 @@ export async function chatJson(ep, messages) {
     ep.timeoutMs,
   );
   if (!res.ok) {
-    const detail = res.raw;
-    const err = new Error(`HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+    const detail = extractErrorDetail(res.raw);
+    const err = new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
     err.status = res.status;
+    err.detail = detail;
     throw err;
   }
   const json = JSON.parse(res.raw);

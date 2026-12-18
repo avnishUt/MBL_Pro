@@ -6,35 +6,41 @@ import { extractWithGemini, fieldWithGemini, geminiEnabled, geminiModel } from '
 import { hasDevanagari, singleSpokenNumber } from './spokenNumber.js';
 import { normalizeValue } from './validate.js';
 
+const cleanEnv = (v) => String(v || '').trim().replace(/^["']|["']$/g, '');
+
 /**
- * Engine order: Claude (if ANTHROPIC_API_KEY) → local LLM (if LLM_BASE_URL +
- * LLM_MODEL) → Gemini (if GEMINI_API_KEY) → offline keyword parser. Each failure falls through to the
- * next, so a live demo never dead-ends. AI_ENGINE pins the first choice.
+ * Engine order: Gemini (if GEMINI_API_KEY) → Claude (if ANTHROPIC_API_KEY) →
+ * local LLM (if LLM_BASE_URL + LLM_MODEL) → offline keyword parser. Each failure
+ * falls through to the next, so a live demo never dead-ends. AI_ENGINE pins the first choice.
  */
 const ENGINES = [
+  { kind: 'gemini', label: 'Gemini', model: geminiModel, enabled: geminiEnabled, vision: geminiEnabled, run: extractWithGemini, field: fieldWithGemini },
   { kind: 'claude', label: 'Claude', model: () => CLAUDE_MODEL, enabled: claudeEnabled, vision: claudeEnabled, run: extractWithClaude, field: fieldWithClaude },
   { kind: 'llm', label: 'Local AI', model: llmModel, enabled: llmEnabled, vision: llmVisionEnabled, run: extractWithLlm, field: fieldWithLlm },
-  { kind: 'gemini', label: 'Gemini', model: geminiModel, enabled: geminiEnabled, vision: geminiEnabled, run: extractWithGemini, field: fieldWithGemini },
 ];
+
+function ordered(filterFn, preferred) {
+  const on = ENGINES.filter(filterFn);
+  const i = on.findIndex((e) => e.kind === preferred);
+  return i > 0 ? [on[i], ...on.filter((_, j) => j !== i)] : on;
+}
 
 /** Engines that can read a photo. The offline parser can't, so AI_ENGINE=offline doesn't apply here. */
 function visionChain() {
-  return ENGINES.filter((e) => e.vision());
+  return ordered((e) => e.vision(), cleanEnv(process.env.AI_ENGINE || 'auto').toLowerCase());
 }
 export const visionEnabled = () => visionChain().length > 0;
 
 export class NoVisionEngineError extends Error {
   constructor() {
-    super('Reading photos needs AI. Set ANTHROPIC_API_KEY, GEMINI_API_KEY or LLM_VISION_MODEL (a local vision model) on the server.');
+    super('Reading photos needs AI. Set GEMINI_API_KEY, ANTHROPIC_API_KEY or LLM_VISION_MODEL (a local vision model) on the server.');
   }
 }
 
 function chain() {
-  const preferred = (process.env.AI_ENGINE || 'auto').toLowerCase();
-  const on = ENGINES.filter((e) => e.enabled());
+  const preferred = cleanEnv(process.env.AI_ENGINE || 'auto').toLowerCase();
   if (preferred === 'offline') return [];
-  const i = on.findIndex((e) => e.kind === preferred);
-  return i > 0 ? [on[i], ...on.filter((_, j) => j !== i)] : on;
+  return ordered((e) => e.enabled(), preferred);
 }
 
 export const OFFLINE_MODEL = 'offline-parser-v1';
@@ -44,6 +50,15 @@ export function engineInfo() {
   const first = chain()[0];
   return first ? { kind: first.kind, label: first.label, model: first.model() } : { kind: 'local', label: 'Offline parser' };
 }
+
+const failureReason = (err) =>
+  err.name === 'TimeoutError'
+    ? 'timed out'
+    : err.status
+      ? `HTTP ${err.status}${err.detail ? `: ${err.detail}` : ''}`
+      : err.message === 'fetch failed'
+        ? 'not reachable'
+        : err.message;
 
 /**
  * @param {{transcript: string, state: object, activeRow: number|null, now: Date}} input
@@ -61,9 +76,7 @@ export async function extract(input, { offlineOnly = false } = {}) {
       return { raw, engine: engine.kind, model: model ?? engine.model(), notice, usage: usage ?? null };
     } catch (err) {
       console.error(`[voice-fill] ${engine.label} extraction failed:`, err.message);
-      const why =
-        err.name === 'TimeoutError' ? 'timed out' : err.status ? `HTTP ${err.status}` : err.message === 'fetch failed' ? 'not reachable' : err.message;
-      failures.push(`${engine.label} unavailable (${why})`);
+      failures.push(`${engine.label} unavailable (${failureReason(err)})`);
     }
   }
   if (input.image) throw new Error(`Couldn't read the photo: ${failures.join('; ')}`);
@@ -75,9 +88,6 @@ export async function extract(input, { offlineOnly = false } = {}) {
     usage: null,
   };
 }
-
-const failureReason = (err) =>
-  err.name === 'TimeoutError' ? 'timed out' : err.status ? `HTTP ${err.status}` : err.message === 'fetch failed' ? 'not reachable' : err.message;
 
 /** English speech into a text field needs no AI: tidy it and keep the words. */
 function tidySentence(text) {
@@ -116,22 +126,20 @@ export async function extractField({ transcript, field, now, lang = 'en-IN' }) {
   // Translating a Hindi remark needs a strong model: a 3B local model changes
   // the meaning (e.g. "looked dirty" → "smelled sour"). So remarks go to
   // FIELD_TRANSLATE_ENGINE first (default Gemini), readings follow AI_ENGINE.
-  const preferred = (field.type === 'text' ? process.env.FIELD_TRANSLATE_ENGINE || 'gemini' : process.env.AI_ENGINE || 'auto').toLowerCase();
-  const on = ENGINES.filter((e) => e.enabled());
-  const i = on.findIndex((e) => e.kind === preferred);
-  const engines = i > 0 ? [on[i], ...on.filter((_, j) => j !== i)] : on;
+  const preferred = cleanEnv(field.type === 'text' ? process.env.FIELD_TRANSLATE_ENGINE || 'gemini' : process.env.AI_ENGINE || 'auto').toLowerCase();
+  const engines = preferred === 'offline' ? [] : ordered((e) => e.enabled(), preferred);
   for (const engine of engines) {
     try {
-      const { value, usage } = await engine.field({ transcript, field, now });
+      const { value, usage, model } = await engine.field({ transcript, field, now });
       if (usage) console.log('[voice-fill] field usage', engine.kind, JSON.stringify(usage));
       if (value === '') {
         // The model heard nothing usable: a stronger model won't invent one.
-        return { value: null, engine: engine.kind, model: engine.model(), notice: failures.length ? `${failures.join('; ')}, so ${engine.label} was used` : null };
+        return { value: null, engine: engine.kind, model: model ?? engine.model(), notice: failures.length ? `${failures.join('; ')}, so ${engine.label} was used` : null };
       }
       const v = normalizeValue(field, value, now);
       if (!v) throw new Error(`gave "${value}", not a valid ${field.type}`);
       const notice = failures.length ? `${failures.join('; ')}, so ${engine.label} was used` : null;
-      return { value: v, engine: engine.kind, model: engine.model(), notice };
+      return { value: v, engine: engine.kind, model: model ?? engine.model(), notice };
     } catch (err) {
       console.error(`[voice-fill] ${engine.label} field fill failed:`, err.message);
       failures.push(`${engine.label} unavailable (${failureReason(err)})`);
