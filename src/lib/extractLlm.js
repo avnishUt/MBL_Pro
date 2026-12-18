@@ -15,6 +15,7 @@ import { FIELD_SCHEMA, FIELD_SYSTEM, SCHEMA, SYSTEM, fieldTurn, imageTurn, parse
 // Read lazily: Vite dev and Vercel populate process.env after import.
 function cfg() {
   const env = process.env;
+  // test
   return {
     baseUrl: (env.LLM_BASE_URL || '').replace(/\/+$/, ''),
     model: env.LLM_MODEL || '',
